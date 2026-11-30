@@ -339,7 +339,8 @@ struct SearchView: View {
                             Spacer()
                             Button("重搜") {
                                 if let img = model.queryThumb, let pkg = app.package {
-                                    model.run(image: img, package: pkg)
+                                    settings.codeFrom = ""; settings.codeTo = ""
+        model.run(image: img, package: pkg)
                                 }
                             }
                             .font(.system(size: 13, weight: .semibold))
@@ -524,7 +525,8 @@ struct SearchView: View {
             } else if let pending = pendingImage, let package = app.package {
                 // 整图 → 自动裁切开；框选 → 关闭（用户已经框好了）
                 settings.autoCrop = !pendingCropped
-                model.run(image: pending, package: package)
+                settings.codeFrom = ""; settings.codeTo = ""
+        model.run(image: pending, package: package)
             }
         } label: {
             VStack(spacing: 3) {
@@ -633,8 +635,6 @@ struct SearchView: View {
                         }
                     }
                     Toggle("局部来图优先", isOn: $settings.localFirst)
-                        .font(.system(size: 13))
-                    Toggle("循环花型增强（实验性功能）", isOn: $settings.allowRepeat)
                         .font(.system(size: 13))
                     Toggle("镜像搜索", isOn: $settings.mirrorEnabled)
                         .font(.system(size: 13))
@@ -981,7 +981,11 @@ struct SearchView: View {
             Button {
                 guard let image = model.queryThumb else { return }
                 settings.deepReview = true
-                if let package = app.package { model.run(image: image, package: package) }
+                if let package = app.package {
+                    settings.codeFrom = ""
+                    settings.codeTo = ""
+                    model.run(image: image, package: package)
+                }
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "arrow.clockwise.circle")
@@ -1014,7 +1018,8 @@ struct SearchView: View {
         batchRunning = true
         Task { @MainActor in
             for (position, image) in images.prefix(3).enumerated() {
-                model.run(image: image, package: package)
+                settings.codeFrom = ""; settings.codeTo = ""
+        model.run(image: image, package: package)
                 while model.busy {
                     try? await Task.sleep(nanoseconds: 250_000_000)
                 }

@@ -76,7 +76,7 @@ final class AppSettings: ObservableObject {
         options.baseInputSize = 336
         options.selectedLibraries = libraryFilter
         options.diagnosticCode = diagnosticCode
-        options.allowRepeat = allowRepeat
+        options.allowRepeat = false   // 功能已下线
         options.autoCrop = autoCrop
         options.localFirst = localFirst
         options.strictness = strictness
