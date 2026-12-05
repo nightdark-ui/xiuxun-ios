@@ -101,14 +101,14 @@ struct SettingsView: View {
                         .font(.system(size: 15))
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
-                    Toggle("同花对齐（实验：同花不同底布更靠前）", isOn: Binding(
+                    Toggle("搜索增强", isOn: Binding(
                         get: { PairHead.shared.enabled },
                         set: { PairHead.shared.enabled = $0 }
                     ))
                     .font(.system(size: 15))
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
-                    Text("开启后搜索用「同花对齐」特征；关闭则完全回到原算法。随时可切换对比。")
+                    Text("用确认过的来图学习后的特征，客户实拍更容易搜到。关闭则回到原始特征。")
                         .font(.system(size: 11))
                         .foregroundColor(UI.textSecondary)
                         .padding(.horizontal, 14)
