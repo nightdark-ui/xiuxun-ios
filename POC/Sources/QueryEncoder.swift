@@ -1,4 +1,4 @@
-﻿import Foundation
+import Foundation
 import CryptoKit
 
 /// 查询特征（与 PC/安卓同结构）
@@ -27,6 +27,8 @@ struct SearchOptions {
     /// 循环花型增强（实验，默认关）
     var allowRepeat: Bool = false
     var localFirst: Bool = false
+    /// 0=极速（1 个角度、跳过 base 精排与 SIFT） 1=标准（4 角度、base 20） 2=完整（8 角度、base 60）
+    var speed: Int = 2
     /// 0 精准 / 1 均衡 / 2 宽松
     var strictness: Int = 1
     /// 诊断：指定款号，搜索后在备注里输出它的排名与分数
