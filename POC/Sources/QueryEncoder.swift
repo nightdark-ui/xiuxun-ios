@@ -102,7 +102,12 @@ final class QueryEncoder {
 
         let angles: [Int] = {
             if !options.rotationEnabled { return [0] }
-            return options.fastMode ? [0, 90, 180, 270] : [0, 45, 90, 135, 180, 225, 270, 315]
+            switch options.speed {
+            case 0: return [0]
+            case 1: return [0, 90, 180, 270]
+            default:
+                return options.fastMode ? [0, 90, 180, 270] : [0, 45, 90, 135, 180, 225, 270, 315]
+            }
         }()
 
         var variants: [(label: String, image: PilImaging.GrayImage)] = []

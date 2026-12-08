@@ -440,7 +440,12 @@ final class GallerySearch {
         // ---------- 3. base 重排 ----------
         // 候选池：深度复核扩到 100，否则 60（与 PC 一致）
         let poolLimit = options.deepReview ? 100 : 60
-        let baseLimit = poolLimit
+        let baseLimit: Int
+        switch options.speed {
+        case 0: baseLimit = 0
+        case 1: baseLimit = min(20, poolLimit)
+        default: baseLimit = poolLimit
+        }
         // 普通搜索用 224（快），深度复试用 336（更准）
         let baseSize = options.deepReview ? 336 : 224
         var baseScores: [Int: Double] = [:]
@@ -452,7 +457,7 @@ final class GallerySearch {
                 ? queryBaseVector
                 : (try? encoder.encodeBase(enhancedGray: workingGray, size: baseSize))
             if let baseQuery = baseQuery {
-                let topForBase = Array(ranked.prefix(baseLimit))
+                let topForBase = baseLimit > 0 ? Array(ranked.prefix(baseLimit)) : []
                 package.withRecallPointer { base, _ in
                     for item in topForBase {
                         let record = base.advanced(by: item.index * GalleryPackage.recallFloats)
@@ -516,7 +521,7 @@ final class GallerySearch {
                width: queryBytes.width,
                height: queryBytes.height
            ) {
-            let topForSift = Array(ranked.prefix(poolLimit))
+            let topForSift = options.speed == 0 ? [] : Array(ranked.prefix(poolLimit))
             let indices = topForSift.map { $0.index }
             if !indices.isEmpty {
                 let results = UnsafeMutablePointer<Double>.allocate(capacity: indices.count)

@@ -32,6 +32,10 @@ final class AppSettings: ObservableObject {
     @Published var localFirst: Bool {
         didSet { UserDefaults.standard.set(localFirst, forKey: "set.localFirst") }
     }
+    @Published var searchSpeed: Int {
+        didSet { UserDefaults.standard.set(searchSpeed, forKey: "set.searchSpeed") }
+    }
+
     @Published var strictness: Int {
         didSet { UserDefaults.standard.set(strictness, forKey: "set.strictness") }
     }
@@ -59,6 +63,7 @@ final class AppSettings: ObservableObject {
         autoCrop = defaults.object(forKey: "set.autoCrop") as? Bool ?? true
         localFirst = defaults.bool(forKey: "set.localFirst")
         strictness = defaults.object(forKey: "set.strictness") as? Int ?? 1
+        searchSpeed = defaults.object(forKey: "set.searchSpeed") as? Int ?? 1
         libraryFilter = Set(defaults.stringArray(forKey: "set.libraryFilter") ?? [])
         codeFrom = defaults.string(forKey: "set.codeFrom") ?? ""
         codeTo = defaults.string(forKey: "set.codeTo") ?? ""
@@ -80,6 +85,7 @@ final class AppSettings: ObservableObject {
         options.autoCrop = autoCrop
         options.localFirst = localFirst
         options.strictness = strictness
+        options.speed = searchSpeed
         options.codeFrom = codeFrom.trimmingCharacters(in: .whitespaces)
         options.codeTo = codeTo.trimmingCharacters(in: .whitespaces)
         return options
@@ -109,6 +115,32 @@ struct SettingsView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
                     Text("用确认过的来图学习后的特征，客户实拍更容易搜到。关闭则回到原始特征。")
+                        .font(.system(size: 11))
+                        .foregroundColor(UI.textSecondary)
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 8)
+                }
+
+                group("搜索速度") {
+                    HStack(spacing: 8) {
+                        ForEach(0..<3, id: \.self) { index in
+                            Button {
+                                settings.searchSpeed = index
+                            } label: {
+                                Text(["极速", "标准", "完整"][index])
+                                    .font(.system(size: 14, weight: settings.searchSpeed == index ? .semibold : .regular))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                                    .background(settings.searchSpeed == index ? UI.orange.opacity(0.16) : Color.clear)
+                                    .foregroundColor(settings.searchSpeed == index ? UI.orange : UI.textSecondary)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    Text("极速：单角度、跳过 base 精排（约 6–10 秒）；标准：4 角度 + 精简 base（约 15–20 秒）；完整：8 角度（约 30 秒，最准）")
                         .font(.system(size: 11))
                         .foregroundColor(UI.textSecondary)
                         .padding(.horizontal, 14)
