@@ -156,7 +156,7 @@ final class SearchModel: ObservableObject {
                 guard let search = self.search else { throw InstallError.verify("搜索器未就绪") }
 
                 ProbeTrace.mark(.runModel)
-                let outcome = try search.search(
+                var outcome = try search.search(
                     enhancedGray: enhanced,
                     options: self.options,
                     encoder: encoder,
@@ -169,6 +169,31 @@ final class SearchModel: ObservableObject {
                         return UIImage(data: data)
                     }
                 )
+
+                // 低分自动补角度：极速档结果不够有把握时，用完整档重搜一次
+                let autoEscalate = UserDefaults.standard.object(forKey: "set.autoEscalate") as? Bool ?? true
+                let topScore = (outcome.hits.first?.score ?? 0) * 100.0
+                if autoEscalate, self.options.speed == 0, topScore < 70.0 {
+                    self.update("把握不足（最佳 \(Int(topScore)) 分），自动补角度重搜…")
+                    var detailed = self.options
+                    detailed.speed = 2
+                    let second = try search.search(
+                        enhancedGray: enhanced,
+                        options: detailed,
+                        encoder: encoder,
+                        progress: { text in self.update("补角度：" + text) },
+                        shouldCancel: { self.cancelRequested },
+                        queryImage: image,
+                        candidateImage: { design in
+                            let url = package.thumbURL(for: design)
+                            guard let data = try? Data(contentsOf: url) else { return nil }
+                            return UIImage(data: data)
+                        }
+                    )
+                    if (second.hits.first?.score ?? 0) > (outcome.hits.first?.score ?? 0) {
+                        outcome = second
+                    }
+                }
 
                 DispatchQueue.main.async {
                     self.hits = outcome.hits

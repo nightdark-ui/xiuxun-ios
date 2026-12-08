@@ -32,6 +32,10 @@ final class AppSettings: ObservableObject {
     @Published var localFirst: Bool {
         didSet { UserDefaults.standard.set(localFirst, forKey: "set.localFirst") }
     }
+    @Published var autoEscalate: Bool {
+        didSet { UserDefaults.standard.set(autoEscalate, forKey: "set.autoEscalate") }
+    }
+
     @Published var searchSpeed: Int {
         didSet { UserDefaults.standard.set(searchSpeed, forKey: "set.searchSpeed") }
     }
@@ -64,6 +68,7 @@ final class AppSettings: ObservableObject {
         localFirst = defaults.bool(forKey: "set.localFirst")
         strictness = defaults.object(forKey: "set.strictness") as? Int ?? 1
         searchSpeed = defaults.object(forKey: "set.searchSpeed") as? Int ?? 1
+        autoEscalate = defaults.object(forKey: "set.autoEscalate") as? Bool ?? true
         libraryFilter = Set(defaults.stringArray(forKey: "set.libraryFilter") ?? [])
         codeFrom = defaults.string(forKey: "set.codeFrom") ?? ""
         codeTo = defaults.string(forKey: "set.codeTo") ?? ""
@@ -141,6 +146,18 @@ struct SettingsView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
                     Text("极速：单角度、跳过 base 精排（约 6–10 秒）；标准：4 角度 + 精简 base（约 15–20 秒）；完整：8 角度（约 30 秒，最准）")
+                        .font(.system(size: 11))
+                        .foregroundColor(UI.textSecondary)
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 8)
+                }
+
+                group("自动补角度") {
+                    Toggle("把握不足时自动补角度（推荐）", isOn: $settings.autoEscalate)
+                        .font(.system(size: 15))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                    Text("极速档搜完若最佳分 < 70，会自动用完整档重搜一次，斜拍图不容易漏。")
                         .font(.system(size: 11))
                         .foregroundColor(UI.textSecondary)
                         .padding(.horizontal, 14)
