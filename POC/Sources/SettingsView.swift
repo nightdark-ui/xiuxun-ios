@@ -32,8 +32,8 @@ final class AppSettings: ObservableObject {
     @Published var localFirst: Bool {
         didSet { UserDefaults.standard.set(localFirst, forKey: "set.localFirst") }
     }
-    @Published var forceFull: Bool {
-        didSet { UserDefaults.standard.set(forceFull, forKey: "set.forceFull") }
+    @Published var fastMode: Bool {
+        didSet { UserDefaults.standard.set(fastMode, forKey: "set.fastMode") }
     }
 
     @Published var autoEscalate: Bool {
@@ -73,7 +73,7 @@ final class AppSettings: ObservableObject {
         strictness = defaults.object(forKey: "set.strictness") as? Int ?? 1
         searchSpeed = defaults.object(forKey: "set.searchSpeed") as? Int ?? 1
         autoEscalate = defaults.object(forKey: "set.autoEscalate") as? Bool ?? true
-        forceFull = defaults.object(forKey: "set.forceFull") as? Bool ?? false
+        fastMode = defaults.object(forKey: "set.fastMode") as? Bool ?? true
         libraryFilter = Set(defaults.stringArray(forKey: "set.libraryFilter") ?? [])
         codeFrom = defaults.string(forKey: "set.codeFrom") ?? ""
         codeTo = defaults.string(forKey: "set.codeTo") ?? ""
@@ -95,7 +95,7 @@ final class AppSettings: ObservableObject {
         options.autoCrop = autoCrop
         options.localFirst = localFirst
         options.strictness = strictness
-        options.speed = forceFull ? 2 : 0   // 强制完整 或 极速+自动补角度
+        options.speed = fastMode ? 0 : 2   // 快速模式=极速；关闭=原版完整
         options.codeFrom = codeFrom.trimmingCharacters(in: .whitespaces)
         options.codeTo = codeTo.trimmingCharacters(in: .whitespaces)
         return options
@@ -125,18 +125,6 @@ struct SettingsView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
                     Text("用确认过的来图学习后的特征，客户实拍更容易搜到。关闭则回到原始特征。")
-                        .font(.system(size: 11))
-                        .foregroundColor(UI.textSecondary)
-                        .padding(.horizontal, 14)
-                        .padding(.bottom, 8)
-                }
-
-                group("搜索模式") {
-                    Toggle("强制完整模式（最准、最慢，约 30 秒）", isOn: $settings.forceFull)
-                        .font(.system(size: 15))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                    Text("开启后每次都跑 8 个角度 + 完整 base 精排；关闭则默认极速（6–10 秒），把握不足才自动补角度。")
                         .font(.system(size: 11))
                         .foregroundColor(UI.textSecondary)
                         .padding(.horizontal, 14)

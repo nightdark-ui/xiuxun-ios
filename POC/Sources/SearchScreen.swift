@@ -659,6 +659,11 @@ struct SearchView: View {
                             libraryChip(pair.element)
                         }
                     }
+                    Toggle("快速模式（约 6–10 秒）", isOn: $settings.fastMode)
+                        .font(.system(size: 13))
+                    Text("开启：极速搜索，把握不足自动补角度；关闭：原版完整模式（约 30 秒，最准）")
+                        .font(.system(size: 11))
+                        .foregroundColor(UI.textSecondary)
                     Toggle("局部来图优先", isOn: $settings.localFirst)
                         .font(.system(size: 13))
                     Toggle("镜像搜索", isOn: $settings.mirrorEnabled)
