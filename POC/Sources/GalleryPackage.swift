@@ -32,6 +32,7 @@ final class GalleryPackage {
     static let recallFloats = clsRows * dim + tileRows * dim + baseDim
     static let recallBytes = recallFloats * 4
 
+    let generation = UUID()
     let root: URL
     let designs: [DesignRef]
     let meta: [String: String]
@@ -104,20 +105,12 @@ final class GalleryPackage {
         guard FileManager.default.fileExists(atPath: recallURL.path) else {
             throw GalleryError.missingFile("recall.bin")
         }
-        var mapped = try Data(contentsOf: recallURL, options: .mappedIfSafe)
+        let mapped = try Data(contentsOf: recallURL, options: .mappedIfSafe)
         let expected = designs.count * Self.recallBytes
-        // 自愈：追加更新中断会留下多余尾部数据，截断回应有大小（前 N 条记录仍然完好）
-        if mapped.count > expected {
-            if let handle = try? FileHandle(forWritingTo: recallURL) {
-                try? handle.truncate(atOffset: UInt64(expected))
-                try? handle.close()
-                mapped = (try? Data(contentsOf: recallURL, options: .mappedIfSafe)) ?? mapped
-                print("[gallery] recall.bin 已截断到 \(expected) 字节")
-            }
-        }
-        guard mapped.count >= expected else {
+        // Never try to repair a shared external gallery on open.
+        guard !designs.isEmpty, mapped.count == expected else {
             throw GalleryError.badIndex(
-                "recall.bin 大小 (mapped.count) 与款数 (designs.count) 不符（应为 (expected)）"
+                "recall.bin 大小 \(mapped.count) 与款数 \(designs.count) 不符（应为 \(expected)），请核对图库版本"
             )
         }
         self.recall = mapped
@@ -167,8 +160,8 @@ enum GalleryError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .missingIndex: return "这个文件夹里没有 index.json，选的不是图库包"
-        case .missingFile(let name): return "图库包缺少 (name)"
-        case .badIndex(let reason): return "index.json 有问题：(reason)"
+        case .missingFile(let name): return "图库包缺少 \(name)"
+        case .badIndex(let reason): return "index.json 有问题，\(reason)"
         }
     }
 }

@@ -1,5 +1,11 @@
 import Foundation
-import CryptoKit
+
+/// Per-result learning input. Never retain dense patch tensors on a result page.
+struct LearningInput {
+    let clsRows: [[Float]]
+    let tileRows: [[Float]]
+}
+
 
 /// 查询特征（与 PC/安卓同结构）
 struct QueryFeatures {
@@ -11,6 +17,7 @@ struct QueryFeatures {
     var patchRows: [[Float]] = []
     var label: String
     var fromCache: Bool = false
+    var learningRows: [Int] = []
 }
 
 /// 搜索选项
@@ -37,28 +44,18 @@ struct SearchOptions {
     var codeTo: String = ""
 }
 
-/// 查询编码器：CLS（10 尺度）+ tile（3×3），带磁盘缓存
+/// 查询编码器：CLS（10 尺度）+ tile（3×3），含完整特征的进程内缓存
 final class QueryEncoder {
     private let small: DinoEncoder
     private var baseEncoders: [Int: DinoEncoder] = [:]
-    private let cacheDir: URL
-    private static let dim = 384
     private let threads: Int
 
     init(threads: Int) throws {
         self.threads = threads
         small = try DinoEncoder(variant: .small, inputSize: 224, threads: threads)
-        let support = (try? FileManager.default.url(
-            for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true
-        )) ?? URL(fileURLWithPath: NSTemporaryDirectory())
-        cacheDir = support.appendingPathComponent("XiuxunQuery", isDirectory: true)
-        try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
     }
 
     var smallLoadMs: Double { small.loadMs }
-
-    /// 最近一次查询特征（供「确认正确」记录学习样本用）
-    private(set) static var lastFeatures: QueryFeatures?
 
     /// 内存查询缓存（含 patchRows，App 重启即清空，不落盘）
     private static var memoryCache: [String: QueryFeatures] = [:]
@@ -86,31 +83,22 @@ final class QueryEncoder {
     /// 编码一张查询图（内部按 8 旋转 × 10 尺度 + 9 tile 批量推理）
     func encode(
         enhancedGray image: PilImaging.GrayImage,
-        options: SearchOptions,
-        originalData: Data
+        options: SearchOptions
     ) throws -> QueryFeatures {
-        let key = Self.cacheKey(
-            data: originalData,
-            rotation: options.rotationEnabled,
-            mirror: options.mirrorEnabled,
-            fast: options.fastMode
-        )
-        if let cached = Self.memoryGet(key) { return cached }
-
         var base = image
         if options.autoCrop {
             base = ImageOps.autoCropSubject(image)
         }
 
-        let angles: [Int] = {
-            if !options.rotationEnabled { return [0] }
-            switch options.speed {
-            case 0: return [0]
-            case 1: return [0, 90, 180, 270]
-            default:
-                return options.fastMode ? [0, 90, 180, 270] : [0, 45, 90, 135, 180, 225, 270, 315]
-            }
-        }()
+        let angles = RetrievalPolicy.angles(rotation: options.rotationEnabled,
+                                            speed: options.speed, fast: options.fastMode)
+        let key = RetrievalPolicy.key(pixels: base.pixels, width: base.width,
+                                      height: base.height, angles: angles,
+                                      mirror: options.mirrorEnabled, repeating: options.allowRepeat)
+        if var cached = Self.memoryGet(key) {
+            cached.fromCache = true
+            return cached
+        }
 
         var variants: [(label: String, image: PilImaging.GrayImage)] = []
         for angle in angles {
@@ -140,14 +128,21 @@ final class QueryEncoder {
         var tileRows: [[Float]] = []
         var patchRows: [[Float]] = []
 
+        var learningRows: [Int] = []
+        func inputs(_ gray: PilImaging.GrayImage) -> [(tensor: [Float], usable: Bool)] {
+            DinoEncoder.queryFractions.map { fraction in
+                let crop = PilImaging.centerCrop(gray, fraction: fraction)
+                let image = PilImaging.resizeBicubic(crop, width: 224, height: 224)
+                return (PilImaging.toTensor(image), RetrievalPolicy.canLearn(image.pixels))
+            }
+        }
         for variant in variants {
             // 10 个尺度一批
-            let fractionTensors = DinoEncoder.queryFractions.map {
-                ImageOps.prepareTensor(variant.image, fraction: $0, size: 224)
-            }
-            let encoded = try small.encode(batch: fractionTensors)
+            let crops = inputs(variant.image)
+            let encoded = try small.encode(batch: crops.map { $0.tensor })
             for (index, item) in encoded.enumerated() {
                 guard let first = item.first else { continue }
+                if crops[index].usable { learningRows.append(clsRows.count) }
                 clsRows.append(normalize(first.cls))
                 // 只保留第一个尺度（fraction 1.0）的 patch，用于 dense 匹配
                 if index == 0, !first.patches.isEmpty {
@@ -174,26 +169,12 @@ final class QueryEncoder {
             }
         }
 
-        for (_, strip) in borderStrips {
-            let tensors = DinoEncoder.queryFractions.map {
-                ImageOps.prepareTensor(strip, fraction: $0, size: 224)
-            }
-            if let encoded = try? small.encode(batch: tensors) {
-                for item in encoded {
+        for variant in borderStrips.map({ $0.1 }) + repeatVariants {
+            let crops = inputs(variant)
+            if let encoded = try? small.encode(batch: crops.map { $0.tensor }) {
+                for (index, item) in encoded.enumerated() {
                     if let first = item.first {
-                        clsRows.append(normalize(first.cls))
-                    }
-                }
-            }
-        }
-
-        for variant in repeatVariants {
-            let tensors = DinoEncoder.queryFractions.map {
-                ImageOps.prepareTensor(variant, fraction: $0, size: 224)
-            }
-            if let encoded = try? small.encode(batch: tensors) {
-                for item in encoded {
-                    if let first = item.first {
+                        if crops[index].usable { learningRows.append(clsRows.count) }
                         clsRows.append(normalize(first.cls))
                     }
                 }
@@ -202,9 +183,8 @@ final class QueryEncoder {
 
         var features = QueryFeatures(clsRows: clsRows, tileRows: tileRows, label: "查询特征")
         features.patchRows = patchRows
-        saveCache(key: key, features: features)
+        features.learningRows = learningRows
         Self.memoryPut(key, features)
-        Self.lastFeatures = features
         return features
     }
 
@@ -256,60 +236,5 @@ final class QueryEncoder {
             for i in 0..<result.count { result[i] = Float(Double(result[i]) / norm) }
         }
         return result
-    }
-
-    private static func cacheKey(data: Data, rotation: Bool, mirror: Bool, fast: Bool) -> String {
-        var hasher = SHA256()
-        hasher.update(data: data)
-        let flags = "\(rotation)-\(mirror)-\(fast)"
-        hasher.update(data: Data(flags.utf8))
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
-    }
-
-    private func cacheURL(_ key: String) -> URL {
-        cacheDir.appendingPathComponent("\(key).qfc")
-    }
-
-    private func saveCache(key: String, features: QueryFeatures) {
-        var blob = Data()
-        var clsCount = UInt32(features.clsRows.count)
-        var tileCount = UInt32(features.tileRows.count)
-        withUnsafeBytes(of: &clsCount) { blob.append(contentsOf: $0) }
-        withUnsafeBytes(of: &tileCount) { blob.append(contentsOf: $0) }
-        for row in features.clsRows {
-            row.withUnsafeBufferPointer { buffer in
-                blob.append(Data(buffer: buffer))
-            }
-        }
-        for row in features.tileRows {
-            row.withUnsafeBufferPointer { buffer in
-                blob.append(Data(buffer: buffer))
-            }
-        }
-        try? blob.write(to: cacheURL(key), options: .atomic)
-    }
-
-    private func loadCache(key: String) -> QueryFeatures? {
-        guard let blob = try? Data(contentsOf: cacheURL(key)), blob.count > 8 else { return nil }
-        return blob.withUnsafeBytes { raw -> QueryFeatures? in
-            let base = raw.baseAddress!
-            let clsCount = Int(base.assumingMemoryBound(to: UInt32.self).pointee)
-            let tileCount = Int(base.advanced(by: 4).assumingMemoryBound(to: UInt32.self).pointee)
-            let floatsOffset = 8
-            let needed = floatsOffset + (clsCount + tileCount) * Self.dim * 4
-            guard blob.count >= needed, clsCount > 0 else { return nil }
-            let floats = base.advanced(by: floatsOffset).assumingMemoryBound(to: Float.self)
-            var clsRows: [[Float]] = []
-            var tileRows: [[Float]] = []
-            for index in 0..<clsCount {
-                let start = index * Self.dim
-                clsRows.append(Array(UnsafeBufferPointer(start: floats + start, count: Self.dim)))
-            }
-            for index in 0..<tileCount {
-                let start = (clsCount + index) * Self.dim
-                tileRows.append(Array(UnsafeBufferPointer(start: floats + start, count: Self.dim)))
-            }
-            return QueryFeatures(clsRows: clsRows, tileRows: tileRows, label: "查询缓存", fromCache: true)
-        }
     }
 }

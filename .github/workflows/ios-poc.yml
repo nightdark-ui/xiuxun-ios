@@ -1,12 +1,11 @@
-﻿name: Build iOS POC
+﻿name: PicSeek 2.0 beta · unsigned test build
 
 on:
   push:
-    branches: [ "main" ]
-  workflow_dispatch:
+    branches: [ "test/picseek-2-0-beta1" ]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -16,6 +15,14 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Run isolated retrieval checks
+        run: |
+          set -euo pipefail
+          xcrun swiftc POC/Sources/RetrievalPolicy.swift Tests/main.swift -o "$RUNNER_TEMP/policy-check"
+          "$RUNNER_TEMP/policy-check"
 
       - name: Show environment
         run: |
@@ -63,6 +70,7 @@ jobs:
             -o POC/Resources/dinov2-base-fp16.onnx \
             https://api.github.com/repos/nightdark-ui/xiuxun-ios/releases/assets/$(curl -s -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" https://api.github.com/repos/nightdark-ui/xiuxun-ios/releases/tags/models-v1 | python3 -c "import sys,json;print([a['id'] for a in json.load(sys.stdin)['assets'] if a['name']=='dinov2-base-fp16.onnx'][0])")
           ls -lh POC/Resources/dinov2-base-fp16.onnx
+          echo "6409de19d46a799fca715e12abdd5ba680bd4c8a3594b9f83e6aa98fc09e6a96  POC/Resources/dinov2-base-fp16.onnx" | shasum -a 256 -c -
 
       - name: Fetch OpenCV framework
         run: |
@@ -94,7 +102,6 @@ jobs:
             for attempt in 1 2 3; do
               echo "== $name attempt $attempt =="
               if curl -fL --retry 3 --retry-delay 5 --max-time 600 -o "Vendor/$name.zip" "$url"; then ok=1; break; fi
-              if curl -fL --retry 3 --retry-delay 5 --max-time 600 -o "Vendor/$name.zip" "https://ghfast.top/$url"; then ok=1; break; fi
               sleep 10
             done
             if [ "$ok" != "1" ]; then echo "download $name failed"; exit 1; fi
@@ -216,12 +223,20 @@ jobs:
           echo "APP=$APP"
           test -n "$APP"
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $GITHUB_RUN_NUMBER" "$APP/Info.plist" || true
-          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 1.0" "$APP/Info.plist" || true
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 2.0" "$APP/Info.plist" || true
           echo "bundle version: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist")"
           mkdir -p Payload
           cp -R "$APP" Payload/
-          NAME="PicSeek-v1.0.${GITHUB_RUN_NUMBER}-unsigned.ipa"
-          zip -r "$NAME" Payload
+          NAME="PicSeek-v2.0-beta.${GITHUB_RUN_NUMBER}-unsigned.ipa"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")" = com.xiuxun.picseek.beta
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")" = 2.0
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist")" = "$GITHUB_RUN_NUMBER"
+          for asset in dinov2-small-fp16.onnx dinov2-base-fp16.onnx pair_head.bin learning.bin; do
+            cmp "Resources/$asset" "$APP/$asset"
+          done
+          zip -qr "$NAME" Payload
+          unzip -tq "$NAME"
+          shasum -a 256 "$NAME" | tee "$NAME.sha256"
           ls -lh "$NAME"
           echo "IPA_NAME=$NAME" >> "$GITHUB_ENV"
 
@@ -243,13 +258,13 @@ jobs:
               echo "$f not found"
             fi
           done
-      - name: Publish release
-        if: success()
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release delete latest --yes --cleanup-tag 2>/dev/null || true
-          gh release create latest POC/PicSeek-v1.0.*.ipa --title "v1.0.$GITHUB_RUN_NUMBER" --notes "commit $GITHUB_SHA"
-          cp POC/PicSeek-v1.0.*.ipa /tmp/PicSeek-latest-unsigned.ipa
-          gh release upload latest /tmp/PicSeek-latest-unsigned.ipa --clobber
-
+      - name: Upload test IPA only
+        uses: actions/upload-artifact@v4
+        with:
+          name: PicSeek-2.0-beta-${{ github.run_number }}
+          path: |
+            POC/PicSeek-v2.0-beta.*-unsigned.ipa
+            POC/PicSeek-v2.0-beta.*-unsigned.ipa.sha256
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0

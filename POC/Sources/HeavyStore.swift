@@ -76,7 +76,7 @@ final class HeavyStore {
             data.withUnsafeBytes { raw in
                 guard let base = raw.baseAddress?.assumingMemoryBound(to: Float.self) else { return }
                 for (index, offset) in offsets.enumerated() {
-                    guard Int(offset) + bytesPerDesign <= data.count else { continue }
+                    guard offset >= 0, offset % 4 == 0, offset <= Int64(data.count - bytesPerDesign) else { continue }
                     let src = base.advanced(by: Int(offset) / 4)
                     let dst = out.baseAddress!.advanced(by: index * perDesign)
                     dst.update(from: src, count: perDesign)
@@ -134,7 +134,7 @@ final class HeavyStore {
         lock.unlock()
 
         let headerBytes = Self.headerFloats * 4
-        guard offset >= 0, Int(offset) + headerBytes <= data.count else { return nil }
+        guard offset >= 0, offset % 4 == 0, offset <= Int64(data.count - headerBytes) else { return nil }
 
         var result = DesignFeatures(
             tiles5: [], edge: [], fm: [], lbp: [], ori: [], radial: [], hu: [], stats: []

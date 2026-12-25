@@ -89,7 +89,9 @@ final class SearchModel: ObservableObject {
     private var cancelRequested = false
     private var encoder: QueryEncoder?
     private var search: GallerySearch?
-    private var packageIdentity = 0
+    private var packageIdentity: UUID?
+    private(set) var learningInput: LearningInput?
+    private(set) var lastCrop = true
 
     func cancel() {
         cancelRequested = true
@@ -97,14 +99,29 @@ final class SearchModel: ObservableObject {
     }
 
     func prepare(package: GalleryPackage) {
-        if search == nil || packageIdentity != package.count {
+        if search == nil || packageIdentity != package.generation {
             search = GallerySearch(package: package)
-            packageIdentity = package.count
+            packageIdentity = package.generation
         }
     }
 
-    func run(image: UIImage, package: GalleryPackage) {
+    func run(image: UIImage, package: GalleryPackage, autoCrop: Bool? = nil, deep: Bool = false) {
         guard !busy else { return }
+        let requestStart = ProcessInfo.processInfo.systemUptime
+        var snapshot = options
+        snapshot.autoCrop = autoCrop ?? lastCrop
+        if deep {
+            snapshot.deepReview = true
+            snapshot.speed = 2
+            snapshot.resultCount = 100
+        }
+        lastCrop = snapshot.autoCrop
+        let request = snapshot
+        let autoEscalate = UserDefaults.standard.object(forKey: "set.autoEscalate") as? Bool ?? true
+        let coarseBoost = AppSettings.shared.coarseBoost
+        LearningStore.shared.loadBundled()
+        let learningSnapshot = LearningStore.shared.samples
+        learningInput = nil
         busy = true
         cancelRequested = false
         errorText = ""
@@ -151,6 +168,7 @@ final class SearchModel: ObservableObject {
                 self.update("预处理…")
                 let enhanced = try ImageOps.loadEnhancedGray(from: tempURL)
 
+                let preprocessMs = (ProcessInfo.processInfo.systemUptime - requestStart) * 1000
                 ProbeTrace.mark(.loadSession)
                 let encoder = try self.getEncoder()
                 guard let search = self.search else { throw InstallError.verify("搜索器未就绪") }
@@ -158,8 +176,10 @@ final class SearchModel: ObservableObject {
                 ProbeTrace.mark(.runModel)
                 var outcome = try search.search(
                     enhancedGray: enhanced,
-                    options: self.options,
+                    options: request,
                     encoder: encoder,
+                    learningSnapshot: learningSnapshot,
+                    coarseBoost: coarseBoost,
                     progress: { text in self.update(text) },
                     shouldCancel: { self.cancelRequested },
                     queryImage: image,
@@ -171,16 +191,17 @@ final class SearchModel: ObservableObject {
                 )
 
                 // 低分自动补角度：极速档结果不够有把握时，用完整档重搜一次
-                let autoEscalate = UserDefaults.standard.object(forKey: "set.autoEscalate") as? Bool ?? true
                 let topScore = (outcome.hits.first?.score ?? 0) * 100.0
-                if autoEscalate, self.options.speed == 0, topScore < 70.0 {
+                if autoEscalate, request.speed == 0, topScore < 70.0, !outcome.hits.isEmpty {
                     self.update("把握不足（最佳 \(Int(topScore)) 分），自动补角度重搜…")
-                    var detailed = self.options
+                    var detailed = request
                     detailed.speed = 2
                     let second = try search.search(
                         enhancedGray: enhanced,
                         options: detailed,
                         encoder: encoder,
+                        learningSnapshot: learningSnapshot,
+                        coarseBoost: coarseBoost,
                         progress: { text in self.update("补角度：" + text) },
                         shouldCancel: { self.cancelRequested },
                         queryImage: image,
@@ -195,10 +216,14 @@ final class SearchModel: ObservableObject {
                     }
                 }
 
+                outcome.timings.preprocessMs = preprocessMs
+                outcome.timings.totalMs = (ProcessInfo.processInfo.systemUptime - requestStart) * 1000
+                let finished = outcome
                 DispatchQueue.main.async {
-                    self.hits = outcome.hits
-                    self.timings = outcome.timings
-                    self.note = outcome.note
+                    self.learningInput = finished.learningInput
+                    self.hits = finished.hits
+                    self.timings = finished.timings
+                    self.note = finished.note
                     self.progressValue = 1.0
             self.stopTicker()
             self.endBackground()
@@ -255,6 +280,8 @@ struct SearchView: View {
     @State private var showCamera = false
     @State private var cropImage: UIImage?
     @State private var detail: SearchHit?
+    @State private var detailInput: LearningInput?
+    @State private var detailImage: UIImage?
     @State private var showScope = false
 
     /// 自适应列数：iPhone 2 列，iPad 更宽时自动 3–4 列
@@ -325,7 +352,9 @@ struct SearchView: View {
 
                                             Button {
                                                 pendingBatch.remove(at: index)
-                                                croppedIndices.remove(index)
+                                                croppedIndices = Set(croppedIndices.compactMap { i -> Int? in
+                                                    i == index ? nil : (i > index ? i - 1 : i)
+                                                })
                                             } label: {
                                                 Image(systemName: "xmark.circle.fill")
                                                     .font(.system(size: 18))
@@ -364,8 +393,7 @@ struct SearchView: View {
                             Spacer()
                             Button("重搜") {
                                 if let img = model.queryThumb, let pkg = app.package {
-                                    settings.codeFrom = ""; settings.codeTo = ""
-        model.run(image: img, package: pkg)
+                                    model.run(image: img, package: pkg)
                                 }
                             }
                             .font(.system(size: 13, weight: .semibold))
@@ -418,7 +446,7 @@ struct SearchView: View {
         .sheet(isPresented: $showMultiPicker) {
             MultiImagePicker(limit: 3) { images in
                 showMultiPicker = false
-                if !images.isEmpty { pendingBatch = Array(images.prefix(3)) }
+                if !images.isEmpty { croppedIndices = []; pendingBatch = Array(images.prefix(3)) }
             }
         }
         .sheet(item: Binding(
@@ -461,7 +489,7 @@ struct SearchView: View {
             set: { if !$0 { detail = nil } }
         )) {
             if let hit = detail {
-                ResultDetail(hit: hit, package: app.package, queryImage: model.queryThumb, rank: detailRank)
+                ResultDetail(hit: hit, package: app.package, queryImage: detailImage, learningInput: detailInput, rank: detailRank)
             }
         }
         }
@@ -549,9 +577,7 @@ struct SearchView: View {
                 startBatch(pendingBatch)
             } else if let pending = pendingImage, let package = app.package {
                 // 整图 → 自动裁切开；框选 → 关闭（用户已经框好了）
-                settings.autoCrop = !pendingCropped
-                settings.codeFrom = ""; settings.codeTo = ""
-        model.run(image: pending, package: package)
+                model.run(image: pending, package: package, autoCrop: !pendingCropped)
             }
         } label: {
             VStack(spacing: 3) {
@@ -848,7 +874,12 @@ struct SearchView: View {
         } else {
             LazyVGrid(columns: columns, spacing: 10) {
                 ForEach(Array(model.hits.prefix(displayLimit).enumerated()), id: \.offset) { index, hit in
-                    Button { detail = hit; detailRank = index + 1 } label: {
+                    Button {
+                        detailImage = model.queryThumb
+                        detailInput = model.learningInput
+                        detailRank = index + 1
+                        detail = hit
+                    } label: {
                         resultCell(hit: hit, rank: index + 1)
                     }
                     .buttonStyle(.plain)
@@ -883,21 +914,6 @@ struct SearchView: View {
         model.note = "已撤回确认：\(lastConfirmedCode ?? "")"
         lastConfirmedSampleID = nil
         lastConfirmedCode = nil
-    }
-
-    /// 记录「确认是这款」：把当前查询特征绑定到这一款
-    private func confirmLearning(hit: SearchHit) {
-        guard let features = QueryEncoder.lastFeatures else { return }
-        let cls = features.clsRows.flatMap { $0 }
-        let tiles = features.tileRows.flatMap { $0 }
-        _ = LearningStore.shared.addSample(
-            featureUUID: hit.design.featureUUID,
-            cls: cls,
-            tiles: tiles
-        )
-        lastConfirmedCode = hit.design.code
-        lastConfirmedSampleID = LearningStore.shared.lastAddedSampleID
-        model.note = "已记录学习样本：\(hit.design.code)（可点「撤回」撤销）"
     }
 
     @State private var manualCode = ""
@@ -991,15 +1007,17 @@ struct SearchView: View {
 
     /// 第二步：确认加入学习
     private func confirmPending() {
-        guard let design = pendingDesign, let features = QueryEncoder.lastFeatures else {
+        guard let design = pendingDesign, let features = model.learningInput else {
             model.note = "请先搜索一次，再手动确认"
             return
         }
-        let cls = features.clsRows.flatMap { $0 }
-        let tiles = features.tileRows.flatMap { $0 }
-        _ = LearningStore.shared.addSample(featureUUID: design.featureUUID, cls: cls, tiles: tiles)
+        let result = LearningStore.shared.confirm(design.featureUUID, input: features)
+        lastConfirmedSampleID = result.id
+        guard result.id != nil else {
+            model.note = result.message ?? "未新增样本"
+            return
+        }
         lastConfirmedCode = design.code
-        lastConfirmedSampleID = LearningStore.shared.lastAddedSampleID
         model.note = "已记录学习样本：\(design.code)（可撤回）"
         pendingDesign = nil
         manualCode = ""
@@ -1010,11 +1028,8 @@ struct SearchView: View {
         VStack(spacing: 6) {
             Button {
                 guard let image = model.queryThumb else { return }
-                settings.deepReview = true
                 if let package = app.package {
-                    settings.codeFrom = ""
-                    settings.codeTo = ""
-                    model.run(image: image, package: package)
+                    model.run(image: image, package: package, deep: true)
                 }
             } label: {
                 HStack(spacing: 6) {
@@ -1042,19 +1057,23 @@ struct SearchView: View {
     /// 批量搜索：一张接一张，出一张显示一张
     private func startBatch(_ images: [UIImage]) {
         guard !images.isEmpty, let package = app.package else { return }
+        let manualCrops = croppedIndices
+        croppedIndices = []
         pendingBatch = []
         batchPages = []
         batchIndex = 0
         batchRunning = true
         Task { @MainActor in
             for (position, image) in images.prefix(3).enumerated() {
-                settings.codeFrom = ""; settings.codeTo = ""
-        model.run(image: image, package: package)
+                guard batchRunning else { return }
+                model.run(image: image, package: package, autoCrop: !manualCrops.contains(position))
                 while model.busy {
                     try? await Task.sleep(nanoseconds: 250_000_000)
                 }
+                guard batchRunning else { return }
                 let page = BatchPage(
                     image: image,
+                    learningInput: model.learningInput,
                     hits: model.hits,
                     timings: model.timings,
                     note: model.note,
@@ -1118,8 +1137,10 @@ struct SearchView: View {
                                 LazyVGrid(columns: columns, spacing: 10) {
                                     ForEach(Array(page.hits.enumerated()), id: \.offset) { index, hit in
                                         Button {
-                                            detail = hit
+                                            detailImage = page.image
+                                            detailInput = page.learningInput
                                             detailRank = index + 1
+                                            detail = hit
                                         } label: {
                                             resultCell(hit: hit, rank: index + 1)
                                         }
@@ -1284,6 +1305,7 @@ struct ResultDetail: View {
     let hit: SearchHit
     let package: GalleryPackage?
     let queryImage: UIImage?
+    let learningInput: LearningInput?
     var rank: Int = 0
     @State private var candidateImage: UIImage?
     @Environment(\.dismiss) private var dismiss
@@ -1335,20 +1357,22 @@ struct ResultDetail: View {
                 .frame(height: 108)
             }
             .sheet(item: $relatedTarget) { target in
-                ResultDetail(hit: target.hit, package: package, queryImage: queryImage, rank: 0)
+                ResultDetail(hit: target.hit, package: package, queryImage: queryImage, learningInput: learningInput, rank: 0)
             }
         }
     }
 
     private func confirmFromDetail() {
-        guard let features = QueryEncoder.lastFeatures else {
+        guard let features = learningInput else {
             detailNote = "请先完成一次搜索"
             return
         }
-        let cls = features.clsRows.flatMap { $0 }
-        let tiles = features.tileRows.flatMap { $0 }
-        _ = LearningStore.shared.addSample(featureUUID: hit.design.featureUUID, cls: cls, tiles: tiles)
-        lastConfirmedSampleID = LearningStore.shared.lastAddedSampleID
+        let result = LearningStore.shared.confirm(hit.design.featureUUID, input: features)
+        lastConfirmedSampleID = result.id
+        guard result.id != nil else {
+            detailNote = result.message ?? "未新增样本"
+            return
+        }
         detailNote = "已记录学习样本：\(hit.design.code)"
     }
 
@@ -1518,6 +1542,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct BatchPage: Identifiable {
     let id = UUID()
     let image: UIImage
+    let learningInput: LearningInput?
     let hits: [SearchHit]
     let timings: SearchTimings?
     let note: String
@@ -1548,17 +1573,20 @@ struct MultiImagePicker: UIViewControllerRepresentable {
 
         func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
             picker.dismiss(animated: true)
-            var images: [UIImage] = []
+            let picks = Array(results.prefix(parent.limit))
+            var images = [UIImage?](repeating: nil, count: picks.count)
             let group = DispatchGroup()
-            for result in results.prefix(parent.limit) {
+            for (index, result) in picks.enumerated() {
                 group.enter()
                 result.itemProvider.loadObject(ofClass: UIImage.self) { object, _ in
-                    if let image = object as? UIImage { images.append(image) }
-                    group.leave()
+                    DispatchQueue.main.async {
+                        images[index] = object as? UIImage
+                        group.leave()
+                    }
                 }
             }
             group.notify(queue: .main) {
-                self.parent.onPick(images)
+                self.parent.onPick(images.compactMap { $0 })
             }
         }
     }

@@ -18,7 +18,8 @@ targets:
     info:
       path: Info.plist
       properties:
-        CFBundleDisplayName: PicSeek 搜图
+        CFBundleDisplayName: PicSeek 测试
+        CFBundleShortVersionString: "2.0"
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen:
           UIImageName: LaunchLogo
@@ -36,7 +37,7 @@ targets:
           NSAllowsArbitraryLoads: true
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.xiuxun.poc
+        PRODUCT_BUNDLE_IDENTIFIER: com.xiuxun.picseek.beta
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         ENABLE_BITCODE: "NO"

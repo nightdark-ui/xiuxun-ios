@@ -40,6 +40,7 @@ struct SearchOutcome {
     var hits: [SearchHit]
     var timings: SearchTimings
     var note: String
+    var learningInput: LearningInput? = nil
 }
 
 /// 图库搜索（第一版：CLS + tile 召回，可选 base 重排；SIFT/结构校验后续再加）
@@ -61,20 +62,20 @@ final class GallerySearch {
         enhancedGray: PilImaging.GrayImage,
         options: SearchOptions,
         encoder: QueryEncoder,
+        learningSnapshot: [ReferenceSample],
+        coarseBoost: Bool,
         progress: (String) -> Void = { _ in },
         shouldCancel: () -> Bool = { false },
         queryImage: UIImage? = nil,
         candidateImage: (DesignRef) -> UIImage? = { _ in nil }
     ) throws -> SearchOutcome {
         let started = Date()
+        let canonicalNamespace = package.generation.uuidString + "/"
         var timings = SearchTimings()
 
         // ---------- 1. 查询编码 ----------
         progress("编码查询特征…")
         let encodeStart = Date()
-        let originalData = Data(
-            (0..<(enhancedGray.width * enhancedGray.height)).map { enhancedGray.pixels[$0] }
-        )
         // PC 的查询预处理（OpenCV 直译）：canonical 512 → 灰度 → CLAHE(2.0, 8×8)
         var canonicalBytes: Data?
         var canonicalWidth = 512
@@ -104,8 +105,7 @@ final class GallerySearch {
         encodeOptions.autoCrop = false   // canonical 已经处理过裁切
         let query = try encoder.encode(
             enhancedGray: workingGray,
-            options: encodeOptions,
-            originalData: originalData
+            options: encodeOptions
         )
         timings.encodeMs = Date().timeIntervalSince(encodeStart) * 1000
 
@@ -211,21 +211,28 @@ final class GallerySearch {
 
         // 第三召回通道：查询图 vs 全库 25 个细 tile（局部图靠它）
         // 预加载 tiles5 到内存省磁盘读；计算保持 double 累加，与既有精度一致
+        let fineStart = Date()
         var fineTiles: [Int: Double] = [:]
         if let heavy = heavy, !pairClsRows.isEmpty {
             progress("细粒度比对…")
             let count = package.designs.count
-            var fineScores = [Double](repeating: 0, count: count)
-            let perDesign = 25 * 384
-
+            let perDesign = 25 * Self.dim
             heavy.preloadTiles5(offsets: package.designs.map { $0.heavyOffset })
-            let dim = 384
-
-            func score(with tiles: [Float], index: Int) {
+            let dim = Self.dim
+            // Keep the original double-precision accumulation and skip excluded records.
+            let indices = candidates.map { $0.index }
+            let flat = heavy.tiles5FlatCopy
+            let scores = UnsafeMutablePointer<Double>.allocate(capacity: indices.count)
+            scores.initialize(repeating: 0, count: indices.count)
+            defer {
+                scores.deinitialize(count: indices.count)
+                scores.deallocate()
+            }
+            func score(_ tiles: [Float], at start: Int) -> Double {
                 var best = 0.0
                 for row in query.tileRows {
                     for tile in 0..<25 {
-                        let offset = tile * dim
+                        let offset = start + tile * dim
                         var dot = 0.0
                         for i in 0..<dim {
                             dot += Double(row[i]) * Double(tiles[offset + i])
@@ -234,37 +241,24 @@ final class GallerySearch {
                     }
                     if best >= 0.999 { break }
                 }
-                fineScores[index] = best
+                return best
             }
-
-            if let flat = heavy.tiles5FlatCopy, flat.count >= count * perDesign {
-                let chunk = 128
-                let chunks = (count + chunk - 1) / chunk
-                DispatchQueue.concurrentPerform(iterations: chunks) { chunkIndex in
-                    let start = chunkIndex * chunk
-                    let end = min(start + chunk, count)
-                    for index in start..<end {
-                        let slice = Array(flat[(index * perDesign)..<((index + 1) * perDesign)])
-                        score(with: slice, index: index)
-                    }
-                }
-            } else {
-                let chunk = 128
-                let chunks = (count + chunk - 1) / chunk
-                DispatchQueue.concurrentPerform(iterations: chunks) { chunkIndex in
-                    let start = chunkIndex * chunk
-                    let end = min(start + chunk, count)
-                    for index in start..<end {
-                        guard let features = heavy.features(at: package.designs[index].heavyOffset) else { continue }
-                        score(with: features.tiles5, index: index)
+            let chunk = 128
+            DispatchQueue.concurrentPerform(iterations: (indices.count + chunk - 1) / chunk) { block in
+                for slot in (block * chunk)..<min((block + 1) * chunk, indices.count) {
+                    let index = indices[slot]
+                    if let values = flat, values.count >= count * perDesign {
+                        scores[slot] = score(values, at: index * perDesign)
+                    } else if let entry = heavy.features(at: package.designs[index].heavyOffset) {
+                        scores[slot] = score(entry.tiles5, at: 0)
                     }
                 }
             }
-
-            for index in 0..<count where fineScores[index] > 0 {
-                fineTiles[index] = fineScores[index]
+            for slot in indices.indices where scores[slot] > 0 {
+                fineTiles[indices[slot]] = scores[slot]
             }
         }
+        timings.fineMs = Date().timeIntervalSince(fineStart) * 1000
 
         var ranked = candidates.sorted {
             let left = max($0.cls, $0.tile, fineTiles[$0.index] ?? 0, baseSims[$0.index] ?? 0)
@@ -274,7 +268,7 @@ final class GallerySearch {
 
         // 诊断：CLS 前 5 名（与 PC 对拍用）
         do {
-            let top = ranked.prefix(5).map { item -> String in
+            let top = ranked.sorted { $0.cls > $1.cls }.prefix(5).map { item -> String in
                 String(format: "%@(%.3f)", package.designs[item.index].code, item.cls)
             }
             let line = "CLS前5: " + top.joined(separator: " ")
@@ -342,11 +336,12 @@ final class GallerySearch {
                 }
             }
         }
-        timings.recallMs = Date().timeIntervalSince(recallStart) * 1000
+        timings.recallMs = max(0, Date().timeIntervalSince(recallStart) * 1000 - timings.fineMs)
 
         if shouldCancel() { throw InstallError.cancelled }
 
         // ---------- 2.5 PC 式召回：local5 保送 + base 保送 + dense 精排 ----------
+        let denseStart = Date()
         var aiScores: [Int: Double] = [:]
         do {
             progress("局部匹配…")
@@ -385,6 +380,7 @@ final class GallerySearch {
                 let sampled = stride(from: 0, to: query.patchRows.count, by: step)
                     .map { query.patchRows[$0] }
                 for item in pool {
+                    if shouldCancel() { throw InstallError.cancelled }
                     let design = package.designs[item.index]
                     autoreleasepool {
                         guard let image = UIImage(contentsOfFile: package.imageURL(for: design).path),
@@ -437,6 +433,9 @@ final class GallerySearch {
             ranked.sort { (aiScores[$0.index] ?? -1) > (aiScores[$1.index] ?? -1) }
         }
 
+        timings.denseMs = Date().timeIntervalSince(denseStart) * 1000
+        if shouldCancel() { throw InstallError.cancelled }
+
         // ---------- 3. base 重排 ----------
         // 候选池：深度复核扩到 100，否则 60（与 PC 一致）
         let poolLimit = options.deepReview ? 100 : 60
@@ -449,7 +448,7 @@ final class GallerySearch {
         // 普通搜索用 224（快），深度复试用 336（更准）
         let baseSize = options.deepReview ? 336 : 224
         var baseScores: [Int: Double] = [:]
-        if ranked.count > 1 {
+        if baseLimit > 0, ranked.count > 1 {
             progress("base 重排…")
             let baseStart = Date()
             // 复用召回阶段已算好的 base 向量（与 PC/安卓一致：base 只前向一次）
@@ -515,7 +514,7 @@ final class GallerySearch {
             return nil
         }()
         let siftStart = Date()
-        if let queryBytes = siftQueryBytes,
+        if options.speed != 0, let queryBytes = siftQueryBytes,
            let queryFeatures = CVLocalMatcher.extractFeatures(
                queryBytes.data,
                width: queryBytes.width,
@@ -532,7 +531,7 @@ final class GallerySearch {
                     autoreleasepool {
                         let path = package.imageURL(for: design).path
                         let canonicalData: Data? = {
-                            if let cached = DesignCanonicalCache.shared.image(path: path) {
+                            if let cached = DesignCanonicalCache.shared.image(path: canonicalNamespace + path) {
                                 return cached
                             }
                             guard let image = UIImage(contentsOfFile: path),
@@ -547,7 +546,7 @@ final class GallerySearch {
                                 outWidth: &width,
                                 outHeight: &height
                             ) else { return nil }
-                            DesignCanonicalCache.shared.store(path: path, data: value)
+                            DesignCanonicalCache.shared.store(path: canonicalNamespace + path, data: value)
                             return value
                         }()
                         guard let canonical = canonicalData,
@@ -567,7 +566,13 @@ final class GallerySearch {
         }
         timings.siftMs = Date().timeIntervalSince(siftStart) * 1000
 
-        let refMap = LearningStore.shared.boostMap(queryRows: pairClsRows)
+        if shouldCancel() { throw InstallError.cancelled }
+        // Same raw rows for confirmation and projected counterparts for scoring.
+        // Keep the original full CLS set for the gallery scan and SL gating.
+        let validRows = query.learningRows
+        let learningInput = LearningInput(clsRows: validRows.map { query.clsRows[$0] },
+                                          tileRows: query.tileRows)
+        let refMap = LearningStore.shared.boostMap(queryRows: validRows.map { pairClsRows[$0] }, localSamples: learningSnapshot)
 
         // 学习样本强制入围：人工确认过的款即使不在前 N，也参与最终打分
         if !refMap.isEmpty {
@@ -651,14 +656,13 @@ final class GallerySearch {
         }
 
 
-        timings.totalMs = Date().timeIntervalSince(started) * 1000
         if query.fromCache { note += note.isEmpty ? "查询特征命中缓存" : "；查询特征命中缓存" }
 
         // 精排结果（保持原样，最多 60）
         var combined = Self.dedupeByCode(Array(finalList.prefix(max(1, options.resultCount))))
 
         // 粗排保底：粗排前 3 名若不在最终前 20，按粗排位置补进前列
-        if AppSettings.shared.coarseBoost {
+        if coarseBoost {
             let coarseOrder = candidates
                 .map { (index: $0.index, score: Self.combined($0.cls, $0.tile)) }
                 .sorted { $0.score > $1.score }
@@ -689,7 +693,7 @@ final class GallerySearch {
         }
 
         // 追加"粗排"参考结果（不精排）：补足到 200 条，供 UI 分段展示
-        let refinedCodes = Set(combined.map { $0.design.code })
+        var refinedCodes = Set(combined.map { $0.design.code })
         var coarseScored: [(index: Int, score: Double)] = candidates
             .map { (index: $0.index, score: max($0.cls, $0.tile)) }
             .sorted { $0.score > $1.score }
@@ -698,7 +702,7 @@ final class GallerySearch {
         for item in coarseScored where combined.count < 200 {
             guard !existingIndices.contains(item.index) else { continue }
             let design = package.designs[item.index]
-            guard !refinedCodes.contains(design.code) else { continue }
+            guard refinedCodes.insert(design.code).inserted else { continue }
             let aiComp = PCScoreFinal.aiComponent(item.score)
             var hit = SearchHit(
                 design: design,
@@ -712,7 +716,8 @@ final class GallerySearch {
             existingIndices.insert(item.index)
         }
 
-        return SearchOutcome(hits: combined, timings: timings, note: note)
+        timings.totalMs = Date().timeIntervalSince(started) * 1000
+        return SearchOutcome(hits: combined, timings: timings, note: note, learningInput: learningInput)
     }
 
     /// 从编号里取出数字部分（SL9015 → 9015）

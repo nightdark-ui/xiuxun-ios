@@ -11,7 +11,8 @@ final class PairHead {
 
     private var weights: [Float] = []   // [out][in] 行主序 384x384
     private var bias: [Float] = []      // 384
-    private var baseCache: [String: [Float]] = [:]
+    private var baseCache: (generation: UUID, values: [Float])?
+    private let cacheLock = NSLock()
 
     var available: Bool { weights.count == Self.dim * Self.dim }
 
@@ -78,11 +79,15 @@ final class PairHead {
         return rows.map { row in transformFlat(row) }
     }
 
-    /// 图库侧 CLS 行（每款 5 行）整体变换，按图库路径缓存
+    /// 图库侧 CLS 行（每款 5 行）整体变换，仅在同一次图库打开期间复用
     func transformedBase(package: GalleryPackage) -> [Float]? {
         guard active else { return nil }
-        let key = package.root.path
-        if let cached = baseCache[key] { return cached }
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if let cached = baseCache, cached.generation == package.generation,
+           cached.values.count == package.count * GalleryPackage.clsRows * Self.dim {
+            return cached.values
+        }
         let rows = GalleryPackage.clsRows
         var out = [Float](repeating: 0, count: package.count * rows * Self.dim)
         var tmp = [Float](repeating: 0, count: Self.dim)
@@ -96,7 +101,7 @@ final class PairHead {
                 }
             }
         }
-        baseCache[key] = out
+        baseCache = (package.generation, out)
         return out
     }
 }

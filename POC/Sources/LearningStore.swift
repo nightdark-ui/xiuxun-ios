@@ -162,7 +162,14 @@ final class LearningStore: ObservableObject {
         }
     }
 
+    private func clearProjectionCache() {
+        pairCacheLock.lock()
+        pairClsCache.removeAll()
+        pairCacheLock.unlock()
+    }
+
     private func rebuildIndex() {
+        clearProjectionCache()
         byUUID = [:]
         // 导出 = 内置样本 + 本地样本（并集，按 uuid+sampleID 去重）
         if !bundledLoaded { loadBundled() }
@@ -189,6 +196,7 @@ final class LearningStore: ObservableObject {
 
     func clear() {
         queue.sync {
+            clearProjectionCache()
             samples = []
             byUUID = [:]
             save()
@@ -198,13 +206,17 @@ final class LearningStore: ObservableObject {
     // MARK: - 打分
 
     private var pairClsCache: [String: [Float]] = [:]
+    private let pairCacheLock = NSLock()
 
     /// 样本 CLS 与查询处于同一特征空间（投影头开启时需同步变换）
     private func pairedCls(of sample: ReferenceSample) -> [Float] {
         guard PairHead.shared.active else { return sample.cls }
-        if let cached = pairClsCache[sample.sampleID] { return cached }
+        let key = sample.featureUUID + "|" + sample.sampleID
+        pairCacheLock.lock()
+        defer { pairCacheLock.unlock() }
+        if let cached = pairClsCache[key] { return cached }
         let transformed = PairHead.shared.transformFlat(sample.cls)
-        pairClsCache[sample.sampleID] = transformed
+        pairClsCache[key] = transformed
         return transformed
     }
 
@@ -251,10 +263,10 @@ final class LearningStore: ObservableObject {
 
     /// 导入安卓学习包（zip）
     /// 参考分：内置包 + 本地样本取最大（人工确认后立即生效）
-    func boostMap(queryRows: [[Float]]) -> [String: Double] {
+    func boostMap(queryRows: [[Float]], localSamples: [ReferenceSample]) -> [String: Double] {
         var result = bundledBoostMap(queryRows: queryRows)
         guard !queryRows.isEmpty else { return result }
-        for sample in samples {
+        for sample in localSamples {
             let rows = sample.clsRows
             guard rows > 0 else { continue }
             let sampleCls = pairedCls(of: sample)
@@ -283,6 +295,16 @@ final class LearningStore: ObservableObject {
         return result
     }
 
+    /// The input belongs to the displayed result, even if another query has finished.
+    func confirm(_ featureUUID: String, input: LearningInput) -> (id: String?, message: String?) {
+        guard !featureUUID.isEmpty, !input.clsRows.isEmpty else {
+            return (nil, "没有足够的花型细节，未记录学习样本")
+        }
+        let added = addSample(featureUUID: featureUUID, cls: input.clsRows.flatMap { $0 },
+                              tiles: input.tileRows.flatMap { $0 })
+        return added ? (lastAddedSampleID, nil) : (nil, "已有相同样本，未重复记录")
+    }
+
     /// 记录一次人工确认（款 uuid + 当前查询特征）
     private(set) var lastAddedSampleID: String?
 
@@ -297,23 +319,23 @@ final class LearningStore: ObservableObject {
         return true
     }
 
-    func addSample(featureUUID: String, cls: [Float], tiles: [Float]) -> Bool {
+    private func addSample(featureUUID: String, cls: [Float], tiles: [Float]) -> Bool {
         guard !featureUUID.isEmpty, !cls.isEmpty, cls.count % 384 == 0 else { return false }
         // 去重：同款 + 特征几乎相同（重复点击/重复确认）不再新增
-        if let existing = samples.first(where: { $0.featureUUID == featureUUID }) {
+        for existing in samples where existing.featureUUID == featureUUID {
             let limit = min(64, min(existing.cls.count, cls.count))
             if limit > 0 {
                 var same = 0
                 for i in 0..<limit where abs(existing.cls[i] - cls[i]) < 0.0005 { same += 1 }
                 if Double(same) / Double(limit) > 0.99 {
-                    lastAddedSampleID = existing.sampleID
+                    lastAddedSampleID = nil
                     return false
                 }
             }
         }
         let sample = ReferenceSample(
             featureUUID: featureUUID,
-            sampleID: "local-\(Int(Date().timeIntervalSince1970))",
+            sampleID: "local-\(UUID().uuidString)",
             cls: cls,
             tiles: tiles
         )
