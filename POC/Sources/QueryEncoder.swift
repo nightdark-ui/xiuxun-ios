@@ -188,6 +188,27 @@ final class QueryEncoder {
         return features
     }
 
+    // The existing gallery contains five centre crops of the unpadded source.
+    // Reuse only the unprojected CLS rows when the same photo is escalated.
+    private var originalCache: (key: String, rows: [[Float]])?
+
+    func originalRows(_ image: PilImaging.GrayImage) throws -> [[Float]] {
+        guard min(image.width, image.height) >= 32 else { return [] }
+        let key = RetrievalPolicy.key(pixels: image.pixels, width: image.width,
+                                      height: image.height, angles: [0], mirror: false, repeating: false)
+        if let cached = originalCache, cached.key == key { return cached.rows }
+        let tensors = DinoEncoder.designFractions.map {
+            ImageOps.prepareTensor(image, fraction: $0, size: 224)
+        }
+        let rows = try small.encode(batch: tensors).compactMap { $0.first?.cls }
+        guard rows.count == tensors.count,
+              rows.allSatisfy({ $0.count == DinoEncoder.dim && $0.allSatisfy({ $0.isFinite }) })
+        else { return [] }
+        let normalized = rows.map { normalize($0) }
+        originalCache = (key, normalized)
+        return normalized
+    }
+
     /// 给候选设计图算 patch token（PC 的 dense 就是实时算这个）
     func designPatches(
         _ image: PilImaging.GrayImage,

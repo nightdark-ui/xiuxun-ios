@@ -37,7 +37,8 @@ enum PCScoreFinal {
         let count = min(a.count, b.count)
         var sum = 0.0
         for i in 0..<count { sum += Double(min(a[i], b[i])) }
-        return min(1.0, sum)
+        // Each of the two RIU2 histograms has unit mass.
+        return min(1.0, sum / 2.0)
     }
 
     /// PC 的 compare_global

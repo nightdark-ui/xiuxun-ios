@@ -29,4 +29,29 @@ enum RetrievalPolicy {
         let n = Double(pixels.count)
         return Double(squares) * n - Double(sum) * Double(sum) >= n * n
     }
+
+    // Query scale maxima are pooled separately for coverage and peak similarity.
+    static func originalEvidence(_ maxima: [Double]) -> (peak: Double, support: Double) {
+        let top = maxima.sorted(by: >).prefix(3)
+        guard let peak = top.first else { return (0, 0) }
+        return (peak, top.reduce(0, +) / Double(top.count))
+    }
+
+    static func fusedScore(original: Double, coarse: Double, dense: Double?) -> Double {
+        let visual = (original + coarse) * 0.5
+        guard let dense else { return max(0, visual - 0.015) }
+        return 0.85 * visual + 0.15 * dense
+    }
+
+    static func learningBoost(visual: Double, evidence: Double) -> Double {
+        visual + 0.15 * max(0, evidence - visual)
+    }
+
+    static func pool(original: [Int], coarse: [Int], fine: [Int], base: [Int]) -> Set<Int> {
+        var chosen = Set(original.prefix(60))
+        chosen.formUnion(coarse.prefix(35))
+        chosen.formUnion(fine.prefix(25))
+        chosen.formUnion(base.prefix(15))
+        return chosen
+    }
 }

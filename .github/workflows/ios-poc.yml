@@ -21,7 +21,7 @@ jobs:
       - name: Run isolated retrieval checks
         run: |
           set -euo pipefail
-          xcrun swiftc POC/Sources/RetrievalPolicy.swift Tests/main.swift -o "$RUNNER_TEMP/policy-check"
+          xcrun swiftc -O POC/Sources/RetrievalPolicy.swift POC/Sources/HeavyStore.swift Tests/main.swift -o "$RUNNER_TEMP/policy-check"
           "$RUNNER_TEMP/policy-check"
 
       - name: Show environment
@@ -43,7 +43,7 @@ jobs:
           fi
 
           echo "trying homebrew"
-          brew install xcodegen || true
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen || true
 
           if ! command -v xcodegen >/dev/null 2>&1; then
             echo "homebrew did not provide xcodegen, falling back to release binary"

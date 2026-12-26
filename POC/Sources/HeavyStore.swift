@@ -1,4 +1,5 @@
 import Foundation
+import Accelerate
 
 /// 读取 heavy.bin 里候选款的重特征（tiles5 + 全局描述子），只读需要的部分。
 ///
@@ -168,27 +169,8 @@ final class HeavyStore {
             result.hu = take(Self.huCount)
             result.stats = take(Self.statsCount)
 
-            // SIFT：siftCount(int32) + kp[count×5] + desc[count×128]
-            let siftCountOffset = Int(offset) + Self.headerFloats * 4
-            if siftCountOffset + 4 <= data.count {
-                let count = Int(data.withUnsafeBytes { raw -> Int32 in
-                    raw.baseAddress!.advanced(by: siftCountOffset).assumingMemoryBound(to: Int32.self).pointee
-                })
-                if count > 0, count < 20000 {
-                    let valueStart = siftCountOffset + 4
-                    let kpBytes = count * 5 * 4
-                    let descBytes = count * 128 * 4
-                    if valueStart + kpBytes + descBytes <= data.count {
-                        data.withUnsafeBytes { raw in
-                            guard let fbase = raw.baseAddress else { return }
-                            let kpPointer = fbase.advanced(by: valueStart).assumingMemoryBound(to: Float.self)
-                            result.siftKeypoints = Array(UnsafeBufferPointer(start: kpPointer, count: count * 5))
-                            let descPointer = fbase.advanced(by: valueStart + kpBytes).assumingMemoryBound(to: Float.self)
-                            result.siftDescriptors = Array(UnsafeBufferPointer(start: descPointer, count: count * 128))
-                        }
-                    }
-                }
-            }
+            // The current matcher extracts RootSIFT directly from the image, so the
+            // variable-length descriptor tail must not be copied into this hot cache.
         }
 
         lock.lock()
@@ -241,6 +223,47 @@ enum DenseMatch {
         let mutualMean = mutualCount > 0 ? mutualSum / Double(mutualCount) : 0
         let maxMean = bestValues.reduce(0, +) / Double(queryCount)
         return min(1.0, max(0.0, 0.70 * maxMean + 0.30 * mutualMean))
+    }
+
+    // Both inputs have already been L2-normalized in QueryEncoder.
+    // Compute Q x D^T once instead of recalculating both norms for every pair.
+    static func normalized(query: [Float], design: NSData) -> Double {
+        let dim = 384
+        let columns = 256
+        let rows = query.count / dim
+        guard rows > 0, rows <= 256, query.count == rows * dim,
+              design.length == columns * dim * MemoryLayout<Float>.stride else { return 0 }
+        var dots = [Float](repeating: 0, count: rows * columns)
+        let target = design.bytes.assumingMemoryBound(to: Float.self)
+        query.withUnsafeBufferPointer { q in
+            dots.withUnsafeMutableBufferPointer { result in
+                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                            Int32(rows), Int32(columns), Int32(dim), 1,
+                            q.baseAddress!, Int32(dim), target, Int32(dim), 0,
+                            result.baseAddress!, Int32(columns))
+            }
+        }
+        var wins = [Int](repeating: 0, count: rows)
+        var best = [Float](repeating: 0, count: rows)
+        var reverse = [Int](repeating: -1, count: columns)
+        var maxima = [Float](repeating: -1, count: columns)
+        for i in 0..<rows {
+            var current: Float = 0
+            for j in 0..<columns {
+                let value = dots[i * columns + j]
+                if value > current { current = value; wins[i] = j }
+                if value > maxima[j] { maxima[j] = value; reverse[j] = i }
+            }
+            best[i] = current
+        }
+        var sum = 0.0, reciprocal = 0.0
+        var count = 0
+        for i in 0..<rows {
+            sum += Double(best[i])
+            if reverse[wins[i]] == i { reciprocal += Double(best[i]); count += 1 }
+        }
+        let score = 0.7 * sum / Double(rows) + 0.3 * reciprocal / Double(max(1, count))
+        return min(1, max(0, score))
     }
 
     static let DesignTileRows = 25

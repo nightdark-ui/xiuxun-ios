@@ -47,6 +47,8 @@ struct SearchOutcome {
 final class GallerySearch {
     private let package: GalleryPackage
     private let heavy: HeavyStore?
+    // One cache per opened GalleryPackage. A folder switch creates a fresh namespace.
+    private let patchCache = NSCache<NSNumber, NSData>()
     private static let dim = 384
     private static let baseDim = 768
 
@@ -56,6 +58,8 @@ final class GallerySearch {
     init(package: GalleryPackage) {
         self.package = package
         self.heavy = HeavyStore(root: package.root)
+        patchCache.totalCostLimit = 40 * 1024 * 1024
+        patchCache.countLimit = 106
     }
 
     func search(
@@ -77,6 +81,7 @@ final class GallerySearch {
         progress("编码查询特征…")
         let encodeStart = Date()
         // PC 的查询预处理（OpenCV 直译）：canonical 512 → 灰度 → CLAHE(2.0, 8×8)
+        var originalGray: PilImaging.GrayImage?
         var canonicalBytes: Data?
         var canonicalWidth = 512
         var canonicalHeight = 512
@@ -96,6 +101,12 @@ final class GallerySearch {
                width: 512,
                height: 512
            ) {
+            if PairHead.shared.active, let source = CVImaging.claheGray(
+                fromRGBA: bytes.data, width: bytes.width, height: bytes.height
+            ), source.count == bytes.width * bytes.height {
+                originalGray = PilImaging.GrayImage(width: bytes.width, height: bytes.height,
+                                                    pixels: [UInt8](source))
+            }
             canonicalBytes = canonical
             let pixels = [UInt8](gray)
             workingGray = PilImaging.GrayImage(width: 512, height: 512, pixels: pixels)
@@ -107,12 +118,16 @@ final class GallerySearch {
             enhancedGray: workingGray,
             options: encodeOptions
         )
+        let rawCLS = originalGray.flatMap { try? encoder.originalRows($0) } ?? []
+        originalGray = nil
         timings.encodeMs = Date().timeIntervalSince(encodeStart) * 1000
 
         // 「同花对齐」投影头：查询 CLS 先变换，图库侧同步变换（可关闭）
-        let pairClsRows: [[Float]] = PairHead.shared.active
-            ? PairHead.shared.transformRows(query.clsRows)
-            : query.clsRows
+        let headBase = PairHead.shared.transformedBase(package: package)
+        let pairClsRows = headBase == nil ? query.clsRows : PairHead.shared.transformRows(query.clsRows)
+        let originalRows = headBase == nil ? [] : PairHead.shared.transformRows(rawCLS)
+        let dual = !originalRows.isEmpty
+        var evidence: [Int: (peak: Double, support: Double)] = [:]
 
         // ---------- 2. 召回 ----------
         progress("扫描图库…")
@@ -140,7 +155,6 @@ final class GallerySearch {
             return fromPrefix.isEmpty ? (toPrefix.isEmpty ? nil : toPrefix) : fromPrefix
         }()
 
-        let headBase: [Float]? = PairHead.shared.transformedBase(package: package)
         package.withRecallPointer { base, count in
             for index in 0..<count {
                 if shouldCancel() { return }
@@ -155,6 +169,14 @@ final class GallerySearch {
                 let record = base.advanced(by: index * GalleryPackage.recallFloats)
                 let clsResult: (score: Double, row: Int)
                 if let hb = headBase {
+                    if dual {
+                        let start = index * GalleryPackage.clsRows * Self.dim
+                        let best = originalRows.map { row in
+                            Self.bestCosineWithRow(queryRows: [row], target: hb, targetOffset: start,
+                                                   rows: GalleryPackage.clsRows).score
+                        }
+                        evidence[index] = RetrievalPolicy.originalEvidence(best)
+                    }
                     clsResult = Self.bestCosineWithRow(
                         queryRows: pairClsRows,
                         target: hb,
@@ -346,29 +368,27 @@ final class GallerySearch {
         do {
             progress("局部匹配…")
 
-            // P0：local5（25 个细 tile 的最高分）前 60 名保送，不看综合排名。
-            // PC: local_ids = argsort(local_scores)[:60] with score > 0.20
             let localOrdered = ranked.sorted {
                 (fineTiles[$0.index] ?? 0) > (fineTiles[$1.index] ?? 0)
-            }
-            var localIds = Set<Int>()
-            for item in localOrdered.prefix(60) where (fineTiles[item.index] ?? 0) > 0.20 {
-                localIds.insert(item.index)
-            }
-
-            // P1：base 768 维前 30 保送（PC: BASE_RECALL_LIMIT = 30）
+            }.filter { (fineTiles[$0.index] ?? 0) > 0.20 }.map { $0.index }
             let baseOrdered = ranked.sorted {
                 (baseSims[$0.index] ?? 0) > (baseSims[$1.index] ?? 0)
+            }.map { $0.index }
+            var poolIds: Set<Int>
+            if dual {
+                let original = ranked.sorted {
+                    (evidence[$0.index]?.support ?? 0) > (evidence[$1.index]?.support ?? 0)
+                }.map { $0.index }
+                let coarse = ranked.sorted {
+                    Self.combined($0.cls, $0.tile) > Self.combined($1.cls, $1.tile)
+                }.map { $0.index }
+                poolIds = RetrievalPolicy.pool(original: original, coarse: coarse,
+                                               fine: localOrdered, base: baseOrdered)
+            } else {
+                poolIds = Set(ranked.prefix(60).map { $0.index })
+                poolIds.formUnion(localOrdered.prefix(60))
+                poolIds.formUnion(baseOrdered.prefix(30))
             }
-            var baseIds = Set<Int>()
-            for item in baseOrdered.prefix(30) {
-                baseIds.insert(item.index)
-            }
-
-            // 候选池 = 排名前 60 ∪ local 保送 ∪ base 保送
-            var poolIds = Set(ranked.prefix(60).map { $0.index })
-            poolIds.formUnion(localIds)
-            poolIds.formUnion(baseIds)
             let pool = ranked.filter { poolIds.contains($0.index) }
 
             // dense：解码设计图 → 与查询同尺度的 patch（PC 的 dense_similarity）
@@ -379,9 +399,15 @@ final class GallerySearch {
                 let step = max(1, query.patchRows.count / 96)
                 let sampled = stride(from: 0, to: query.patchRows.count, by: step)
                     .map { query.patchRows[$0] }
+                let flatQuery = sampled.flatMap { $0 }
                 for item in pool {
                     if shouldCancel() { throw InstallError.cancelled }
                     let design = package.designs[item.index]
+                    let cacheKey = NSNumber(value: item.index)
+                    if let stored = patchCache.object(forKey: cacheKey) {
+                        denseScores[item.index] = DenseMatch.normalized(query: flatQuery, design: stored)
+                        continue
+                    }
                     autoreleasepool {
                         guard let image = UIImage(contentsOfFile: package.imageURL(for: design).path),
                               let bytes = ImageOps.rgbaBytes(image, maxSide: 1280),
@@ -408,18 +434,20 @@ final class GallerySearch {
                         var flat = [Float]()
                         flat.reserveCapacity(rows.count * 384)
                         for row in rows { flat.append(contentsOf: row) }
-                        denseScores[item.index] = DenseMatch.similarity(
-                            queryPatches: sampled,
-                            designTiles: flat
-                        )
+                        guard flat.count == 256 * Self.dim else { return }
+                        let stored = flat.withUnsafeBufferPointer { Data(buffer: $0) as NSData }
+                        patchCache.setObject(stored, forKey: cacheKey, cost: stored.length)
+                        denseScores[item.index] = DenseMatch.normalized(query: flatQuery, design: stored)
                     }
                 }
             }
 
-            // PC: base_score = 0.20*cls + 0.80*dense；ai = 0.65*base_score + 0.35*tile
-            //     ai = max(ai, 0.92*base_cls)
             for item in ranked {
-                if poolIds.contains(item.index) {
+                if let original = evidence[item.index] {
+                    aiScores[item.index] = RetrievalPolicy.fusedScore(
+                        original: original.peak, coarse: Self.combined(item.cls, item.tile),
+                        dense: denseScores[item.index])
+                } else if poolIds.contains(item.index) {
                     let dense = denseScores[item.index] ?? 0
                     let baseScore = 0.20 * item.cls + 0.80 * dense
                     var ai = 0.65 * baseScore + 0.35 * item.tile
@@ -587,8 +615,8 @@ final class GallerySearch {
                     score: 0,
                     clsScore: cand.cls,
                     tileScore: cand.tile,
-                    baseScore: baseSims[design.index] ?? 0,
-                    aiScore: ref
+                    baseScore: dual ? 0 : (baseSims[design.index] ?? 0),
+                    aiScore: dual ? (aiScores[design.index] ?? Self.combined(cand.cls, cand.tile)) : ref
                 ))
                 existing.insert(design.index)
             }
@@ -596,6 +624,7 @@ final class GallerySearch {
 
         var scored: [SearchHit] = []
         scored.reserveCapacity(finalList.count)
+        let edgeQuery = globalQuery.edge.map { $0 / 255.0 }
         for var hit in finalList {
             let index = hit.design.index
             guard let features = heavy?.features(at: hit.design.heavyOffset) else {
@@ -604,7 +633,7 @@ final class GallerySearch {
             }
             let sims = PCScoreFinal.compareGlobal(query: globalQuery, design: features)
             let edge = StructureScore.edgeCorrelation(
-                globalQuery.edge.map { $0 / 255.0 },
+                edgeQuery,
                 features.edge
             )
             let local = siftScores[index] ?? 0
@@ -612,10 +641,12 @@ final class GallerySearch {
 
             var aiComp = PCScoreFinal.aiComponent(hit.aiScore)
             if let ref = refMap[hit.design.featureUUID], ref >= 0.72 {
-                aiComp = PCScoreFinal.aiComponent(ref)
+                let vote = PCScoreFinal.aiComponent(ref)
+                aiComp = dual ? RetrievalPolicy.learningBoost(visual: aiComp, evidence: vote) : vote
             }
             if hit.baseScore > 0 {
-                aiComp = 0.70 * aiComp + 0.30 * PCScoreFinal.aiComponent(hit.baseScore)
+                let weight = dual ? 0.10 : 0.30
+                aiComp = (1 - weight) * aiComp + weight * PCScoreFinal.aiComponent(hit.baseScore)
             }
             // 细窗抬权：仅在「局部来图优先」开启时生效（整图搜索保持基准精度）
             if options.localFirst, let fine = fineTiles[index], fine >= 0.55 {
@@ -682,7 +713,8 @@ final class GallerySearch {
                     tileScore: item.score,
                     baseScore: 0
                 )
-                let target = min(combined.count, max(0, pos))
+                // Preserve the verified leaders while keeping the three fallback slots in the first 20.
+                let target = min(combined.count, dual ? pos + 3 : pos)
                 combined.insert(hit, at: target)
                 inserted.insert(item.index)
                 combined = Self.dedupeByCode(combined)

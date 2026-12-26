@@ -45,6 +45,7 @@ final class MemoryGuard {
 
     func trim(reason: String) {
         cache.removeAllObjects()
+        DesignCanonicalCache.shared.clear()
         queue.async { Self.pruneQueryCache() }
         NSLog("[MemoryGuard] trimmed (%@)", reason)
     }
